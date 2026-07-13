@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+/*
+  Stone Age palette per megalomania-ui-art-direction.md §3.
+  Each age will eventually swap these CSS variables — see App.tsx AGE_PALETTES.
+*/
+:root {
+  --bg-deep: #201a16;
+  --bg-panel: #2b241f;
+  --accent-primary: #c98a4b;   /* ochre */
+  --accent-secondary: #a8563b; /* terracotta */
+  --text-primary: #f2e9df;
+  --text-muted: #b8a996;
+  --glow: #e0a15c;
+}
+
+body {
+  background: radial-gradient(ellipse at top, var(--bg-panel), var(--bg-deep));
+  color: var(--text-primary);
+  font-family: 'Inter', system-ui, sans-serif;
+  min-height: 100vh;
+  /* Age-up is the one deliberately bigger animation beat in the app
+     (art direction doc §3) — the background mood eases into its new
+     palette rather than snapping. Scoped to body only, not every element,
+     so ordinary hover/click interactions stay crisp rather than sluggish. */
+  transition: background-color 1.4s ease, color 1.4s ease;
+}
+
+@keyframes softPulse {
+  0% { box-shadow: 0 0 0px 0px var(--glow); }
+  50% { box-shadow: 0 0 16px 2px var(--glow); }
+  100% { box-shadow: 0 0 0px 0px var(--glow); }
+}
+.pulse-on-change {
+  animation: softPulse 900ms ease-out;
+}
