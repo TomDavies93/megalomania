@@ -10,6 +10,7 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkdir } from "node:fs/promises";
 import { RESEARCH_SEED } from "./researchData.js";
 import { UNIT_SEED } from "./unitData.js";
 
@@ -18,6 +19,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // (e.g. /data/megalomania.db) so player data survives restarts/redeploys.
 // Locally it falls back to a file next to the source.
 const DB_PATH = process.env.DATABASE_PATH ?? path.join(__dirname, "..", "megalomania.db");
+
+// Ensure parent directory exists before creating the database
+const dbDir = path.dirname(DB_PATH);
+await mkdir(dbDir, { recursive: true });
+
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
@@ -522,3 +528,4 @@ export function nextTickNumber(): number {
 export function advancePlanetTick(tickNumber: number) {
   db.prepare("UPDATE planet_state SET current_tick_number = ? WHERE id = 1").run(tickNumber);
 }
+
