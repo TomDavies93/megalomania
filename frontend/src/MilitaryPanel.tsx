@@ -59,9 +59,34 @@ export function MilitaryPanel({ country, onChanged, refreshKey }: { country: Cou
   const specialWeapons = units.filter((u) => u.role === "special_weapon");
   const ownedWmds = specialWeapons.filter((u) => u.owned_count > 0);
 
+  // Item 16: total force strength summaries.
+  const totalAttack = units.reduce((s, u) => s + u.attack_stat * u.owned_count, 0);
+  const totalDefence = units.reduce((s, u) => s + u.defence_stat * u.owned_count, 0);
+  const totalUnits = units.reduce((s, u) => s + u.owned_count, 0);
+
   return (
     <section className="bg-[var(--bg-panel)]/60 rounded-2xl p-6 border border-white/5 space-y-6">
       <h2 className="text-sm uppercase tracking-wide text-[var(--text-muted)]">Military</h2>
+
+      {/* Force strength summary */}
+      <div className="grid grid-cols-3 gap-3">
+        <div className="bg-black/20 rounded-xl px-4 py-3 border border-white/5">
+          <div className="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Total Attack</div>
+          <div className="text-lg font-semibold text-[var(--accent-primary)]">
+            {Math.round(totalAttack).toLocaleString()}
+          </div>
+        </div>
+        <div className="bg-black/20 rounded-xl px-4 py-3 border border-white/5">
+          <div className="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Total Defence</div>
+          <div className="text-lg font-semibold text-[var(--accent-secondary)]">
+            {Math.round(totalDefence).toLocaleString()}
+          </div>
+        </div>
+        <div className="bg-black/20 rounded-xl px-4 py-3 border border-white/5">
+          <div className="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Total Units</div>
+          <div className="text-lg font-semibold">{totalUnits.toLocaleString()}</div>
+        </div>
+      </div>
 
       <div className="grid md:grid-cols-2 gap-6">
         <UnitGroup

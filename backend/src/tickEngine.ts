@@ -8,10 +8,11 @@
 
 import { db, nextTickNumber, advancePlanetTick } from "./db.js";
 import { runTick, computeResearchOutput, type CountryState } from "./formulas.js";
+import { getGroupBenefits } from "./diplomacy.js";
 import { applyResearchProgress } from "./research.js";
 import { recomputePowerScore, updateTargetStreak } from "./military.js";
-import { computeAverageIncome } from "./jobs.js";
-import { runMiningTick } from "./mining.js";
+import { runMiningTick, applyAgeDepositJump } from "./mining.js";
+import { effectsForCountry } from "./worlds.js";
 import { accrueLoanInterest } from "./bank.js";
 import { applyTourismIncome } from "./cities.js";
 import { recordHistorySnapshot } from "./world.js";
@@ -54,6 +55,12 @@ function rowToState(row: any): CountryState {
     education_spend_pct: row.education_spend_pct,
     business_tech: row.business_tech,
     research_output_bonus: row.research_output_bonus,
+    current_age: row.current_age,
+    // Item 1: the world's terrain modifiers ride along with the state so the
+    // pure tick formulas stay pure.
+    world_food_mult: row.__fx?.food_mult ?? 1,
+    world_wood_mult: row.__fx?.wood_mult ?? 1,
+    world_research_mult: row.__fx?.research_mult ?? 1,
   };
 }
 
@@ -64,9 +71,10 @@ export function runGlobalTick() {
   const results: { countryId: number; events: string[] }[] = [];
 
   for (const row of countries) {
+    // Attach this country's world effects before mapping to state.
+    (row as any).__fx = effectsForCountry(row.id);
     const before = rowToState(row);
-    const averageIncome = computeAverageIncome(row.id, before.business_tech);
-    const { next, events, deltas } = runTick(before, averageIncome);
+    const { next, events, deltas } = runTick(before);
     // NOTE: runMiningTick / applyTourismIncome / decayContamination write to
     // the DB directly, so they MUST run *after* the next-state UPDATE below —
     // running them before it meant the money write (computed from the stale
@@ -161,15 +169,28 @@ export function runGlobalTick() {
 
     // --- Research progress, balance doc §4 (skipped for collapsed/AI countries this slice) ---
     if (!collapsed) {
-      const researchOutput = computeResearchOutput(next);
+      const groupBenefits = getGroupBenefits(row.id);
+      const researchOutput =
+        computeResearchOutput(next) * (1 + groupBenefits.research_bonus_pct / 100);
       const { completedKey, ageAdvancedTo } = applyResearchProgress(row.id, researchOutput);
       const researchEvents: string[] = [];
       if (completedKey) researchEvents.push(`Research completed: ${completedKey.replace(/_/g, " ")}.`);
       if (ageAdvancedTo) {
-        researchEvents.push(`Your country has entered the ${ageAdvancedTo} age!`);
+        const ageName = ageAdvancedTo.charAt(0).toUpperCase() + ageAdvancedTo.slice(1);
+        // Item 8: new prospecting tech steps every deposit up to the new age's
+        // ceiling (and opens oil/uranium when their age arrives).
+        const jumped = applyAgeDepositJump(row.id, ageAdvancedTo);
+        researchEvents.push(
+          `A NEW AGE DAWNS! Your civilisation has advanced into the ${ageName} Age. New technologies, professions and greater prosperity await!`
+        );
+        if (jumped.length > 0) {
+          researchEvents.push(
+            `Prospectors report vastly larger ${jumped.join(", ")} reserves now within reach.`
+          );
+        }
         postSystemNews(
-          `${row.country_name} enters the ${ageAdvancedTo} age`,
-          `${row.country_name} has advanced into the ${ageAdvancedTo} age after completing sufficient research.`
+          `${row.country_name} enters the ${ageName} age`,
+          `${row.country_name} has advanced into the ${ageName} age after completing sufficient research.`
         );
       }
       if (researchEvents.length > 0) {
@@ -195,5 +216,32 @@ export function runGlobalTick() {
   accrueLoanInterest();
   recordHistorySnapshot();
   advancePlanetTick(tickNumber);
+  pruneOldTickLogs(tickNumber);
   return { tickNumber, results };
+}
+
+/**
+ * tick_log gains a row per country per tick and nothing ever removed them, so a
+ * long season grew it without bound (60 countries over 3 months = ~130k rows,
+ * ~25MB) and every dashboard load scanned more of it. The UI only ever reads the
+ * last 20 ticks, so keeping a few hundred is generous. Runs cheaply: it's a
+ * single indexed delete, and only every 50th tick.
+ */
+const TICK_LOG_RETENTION = 300;
+
+function pruneOldTickLogs(currentTick: number) {
+  if (currentTick % 50 !== 0) return;
+  const cutoff = currentTick - TICK_LOG_RETENTION;
+  if (cutoff <= 0) return;
+  try {
+    db.prepare("DELETE FROM tick_log WHERE tick_number < ?").run(cutoff);
+    // planet_history_snapshots is one row per tick globally and getHistory()
+    // already caps at 100, so trim it on the same schedule.
+    db.prepare(
+      `DELETE FROM planet_history_snapshots
+       WHERE id NOT IN (SELECT id FROM planet_history_snapshots ORDER BY snapshot_at DESC LIMIT 500)`
+    ).run();
+  } catch (err) {
+    console.warn("[tick] prune failed:", err);
+  }
 }

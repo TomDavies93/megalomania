@@ -1,6 +1,8 @@
 // api.ts
 export interface Country {
   id: number;
+  /** Item 1: which world this country lives on. */
+  world_id?: number | null;
   country_name: string;
   capital_city_name: string;
   current_age: string;
@@ -34,6 +36,8 @@ export interface ResearchEntry {
   cost_research_points: number;
   status: "locked" | "available" | "in_progress" | "completed";
   progress_points: number;
+  prerequisite_keys: string[];
+  effect_json: Record<string, number>;
 }
 
 export interface UnitRosterEntry {
@@ -113,15 +117,18 @@ export interface MineSummary {
   tier: number;
   capacity_per_tick: number;
   deposit_remaining: number;
+  deposit_max: number;
   upgrade_cost: number;
 }
 
-export interface JobAssignment {
+export interface JobBreakdown {
   key: string;
   display_name: string;
   base_income: number;
   unlocked: boolean;
-  workers_assigned: number;
+  workers: number;
+  share_pct: number;
+  wage: number;
 }
 
 export interface LoanEntry {
@@ -259,11 +266,19 @@ export async function listCountries(): Promise<Pick<Country, "id" | "country_nam
   return fetchJsonArray<Pick<Country, "id" | "country_name" | "capital_city_name" | "origin">>(`${BASE}/countries`);
 }
 
-export async function createCountry(country_name: string, capital_city_name: string): Promise<Country> {
+export async function createCountry(
+  countryName: string,
+  capitalCityName: string,
+  worldId?: number
+): Promise<any> {
   const res = await authFetch(`${BASE}/countries`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ country_name, capital_city_name }),
+    body: JSON.stringify({
+      country_name: countryName,
+      capital_city_name: capitalCityName,
+      world_id: worldId,
+    }),
   });
   return res.json();
 }
@@ -382,6 +397,11 @@ export async function getAllGroups(groupType?: string): Promise<GroupSummary[]> 
 
 export async function getCountryGroups(countryId: number): Promise<GroupSummary[]> {
   return fetchJsonArray<GroupSummary>(`${BASE}/countries/${countryId}/groups`);
+}
+
+export async function getGroupBenefits(countryId: number): Promise<{ trade_fee_discount_pct: number; military_defence_bonus_pct: number; research_bonus_pct: number; in_bank_group: boolean; descriptions: string[] }> {
+  const res = await authFetch(`${BASE}/countries/${countryId}/group-benefits`);
+  return res.json();
 }
 
 export async function createGroup(
@@ -507,17 +527,8 @@ export async function buildMine(countryId: number, resource: string): Promise<{ 
 }
 
 // --- Jobs ---
-export async function getJobs(countryId: number): Promise<JobAssignment[]> {
-  return fetchJsonArray<JobAssignment>(`${BASE}/countries/${countryId}/jobs`);
-}
-
-export async function assignWorkers(countryId: number, key: string, workers: number): Promise<{ ok: boolean; error?: string }> {
-  const res = await authFetch(`${BASE}/countries/${countryId}/jobs/${key}/assign`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ workers }),
-  });
-  return res.json();
+export async function getJobs(countryId: number): Promise<JobBreakdown[]> {
+  return fetchJsonArray<JobBreakdown>(`${BASE}/countries/${countryId}/jobs`);
 }
 
 // --- Bank loans ---
@@ -528,8 +539,7 @@ export async function getLoans(countryId: number): Promise<LoanEntry[]> {
 export async function requestLoan(
   lenderGroupId: number,
   borrowerCountryId: number,
-  principal: number,
-  interestRatePct: number
+  principal: number
 ): Promise<{ ok: boolean; error?: string }> {
   const res = await authFetch(`${BASE}/loans`, {
     method: "POST",
@@ -538,9 +548,13 @@ export async function requestLoan(
       lender_group_id: lenderGroupId,
       borrower_country_id: borrowerCountryId,
       principal,
-      interest_rate_pct: interestRatePct,
     }),
   });
+  return res.json();
+}
+
+export async function getCreditLimit(countryId: number): Promise<{ max_loan: number; interest_rate_pct: number }> {
+  const res = await authFetch(`${BASE}/countries/${countryId}/credit-limit`);
   return res.json();
 }
 
@@ -678,41 +692,34 @@ export async function getMonuments(countryId: number): Promise<any[]> {
   return fetchJsonArray<any>(`${BASE}/countries/${countryId}/monuments`);
 }
 
-export async function buildMonument(cityId: number, countryId: number, name: string): Promise<{ ok: boolean; error?: string }> {
+export async function getMonumentSizes(countryId: number, cityId?: number): Promise<any[]> {
+  const q = cityId ? `?city_id=${cityId}` : "";
+  return fetchJsonArray<any>(`${BASE}/countries/${countryId}/monument-sizes${q}`);
+}
+
+export async function buildMonument(cityId: number, countryId: number, name: string, size = "small"): Promise<{ ok: boolean; error?: string }> {
   const res = await authFetch(`${BASE}/cities/${cityId}/monuments`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ country_id: countryId, name }),
+    body: JSON.stringify({ country_id: countryId, name, size }),
   });
   return res.json();
 }
 
 // --- World / Meta ---
-export async function getWorldCountries(sort = "land"): Promise<any[]> {
-  return fetchJsonArray<any>(`${BASE}/world/countries?sort=${sort}`);
+export async function getWorldCountries(sort = "land", worldId?: number): Promise<any[]> {
+  const w = worldId !== undefined ? `&world_id=${worldId}` : "";
+  return fetchJsonArray<any>(`${BASE}/world/countries?sort=${sort}${w}`);
 }
 
 export async function getWorldGroups(): Promise<any[]> {
   return fetchJsonArray<any>(`${BASE}/world/groups`);
 }
 
-export async function getWorldRecords(): Promise<any> {
-  const empty = { biggest: [], richest: [], mostPopulated: [], strongest: [], topMonuments: [] };
-  try {
-    const res = await authFetch(`${BASE}/world/records`);
-    if (!res.ok) return empty;
-    const data = await res.json();
-    // Guarantee every expected array field exists, so callers can .map freely.
-    return {
-      biggest: Array.isArray(data.biggest) ? data.biggest : [],
-      richest: Array.isArray(data.richest) ? data.richest : [],
-      mostPopulated: Array.isArray(data.mostPopulated) ? data.mostPopulated : [],
-      strongest: Array.isArray(data.strongest) ? data.strongest : [],
-      topMonuments: Array.isArray(data.topMonuments) ? data.topMonuments : [],
-    };
-  } catch {
-    return empty;
-  }
+export async function getWorldRecords(worldId?: number): Promise<any> {
+  const w = worldId !== undefined ? `?world_id=${worldId}` : "";
+  const res = await authFetch(`${BASE}/world/records${w}`);
+  return res.json();
 }
 
 export async function getWorldWars(): Promise<any[]> {
@@ -721,6 +728,12 @@ export async function getWorldWars(): Promise<any[]> {
 
 export async function getWorldHistory(): Promise<any[]> {
   return fetchJsonArray<any>(`${BASE}/world/history`);
+}
+
+export async function getWorldTotals(worldId?: number): Promise<{ total_population: number; total_land: number; total_countries: number; total_military_power: number }> {
+  const w = worldId !== undefined ? `?world_id=${worldId}` : "";
+  const res = await authFetch(`${BASE}/world/totals${w}`);
+  return res.json();
 }
 
 // --- M.I.N. News ---
@@ -756,9 +769,9 @@ export async function claimAdWatchReward(countryId: number): Promise<{ ok: boole
   return res.json();
 }
 
-export async function getRedemptionOptions(): Promise<Record<string, { cost: number; resource: string; amount: number }>> {
+export async function getRedemptionOptions(countryId: number): Promise<Record<string, { cost: number; resource: string; amount: number; label: string }>> {
   try {
-    const res = await authFetch(`${BASE}/community-points/redemption-options`);
+    const res = await authFetch(`${BASE}/countries/${countryId}/community-points/redemption-options`);
     if (!res.ok) return {};
     return await res.json();
   } catch {
@@ -777,4 +790,79 @@ export async function redeemCommunityPoints(countryId: number, optionKey: string
 
 export async function getCommunityPointsHistory(countryId: number): Promise<any[]> {
   return fetchJsonArray<any>(`${BASE}/countries/${countryId}/community-points/history`);
+}
+
+
+// --- Worlds & galaxy (items 1 & 2) ---
+export interface WorldEffects {
+  food_mult: number;
+  wood_mult: number;
+  metal_mult: number;
+  gold_mult: number;
+  uranium_mult: number;
+  oil_mult: number;
+  research_mult: number;
+  description: string;
+}
+
+export interface WorldSummary {
+  id: number;
+  name: string;
+  world_type: "green" | "ocean" | "ice";
+  status: string;
+  created_at: string;
+  country_count: number;
+  world_day: number;
+  effects: WorldEffects;
+  is_open: boolean;
+}
+
+export async function getWorlds(): Promise<WorldSummary[]> {
+  return fetchJsonArray<WorldSummary>(`${BASE}/worlds`);
+}
+
+export async function getWorld(id: number): Promise<WorldSummary | null> {
+  try {
+    const res = await authFetch(`${BASE}/worlds/${id}`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function getGalaxy(): Promise<{ galaxy_day: number; open_world_id: number }> {
+  const res = await authFetch(`${BASE}/galaxy`);
+  return res.json();
+}
+
+// --- Item 3: gold packages ---
+export interface GoldPackage {
+  key: string;
+  label: string;
+  gold: number;
+  bonus_gold: number;
+  price_gbp: number;
+  blurb: string;
+}
+
+export async function getGoldPackages(): Promise<{ packages: GoldPackage[]; payment_provider_configured: boolean }> {
+  const res = await authFetch(`${BASE}/gold-packages`);
+  return res.json();
+}
+
+export async function beginGoldCheckout(countryId: number, packageKey: string): Promise<{ ok?: boolean; error?: string; order_id?: number; checkout_url?: string | null; payment_provider_configured?: boolean }> {
+  const res = await authFetch(`${BASE}/gold-purchase/checkout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ country_id: countryId, package_key: packageKey }),
+  });
+  return res.json();
+}
+
+
+// --- Tick clock ---
+export async function getNextTick(): Promise<{ seconds_until_next_tick: number; tick_interval_seconds: number }> {
+  const res = await authFetch(`${BASE}/tick/next`);
+  return res.json();
 }

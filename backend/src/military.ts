@@ -5,6 +5,8 @@
 // widening-band timer addition), and battle resolution.
 
 import { db } from "./db.js";
+import { getGroupBenefits } from "./diplomacy.js";
+import { ageMultiplier } from "./formulas.js";
 
 interface UnitTypeRow {
   id: number;
@@ -100,7 +102,15 @@ export function buyUnits(
     | undefined;
   if (!country) return { ok: false, error: "country not found" };
 
-  const totalCost = unit.cost_money * quantity;
+  // Unit prices are stored as flat stone-age values. Mines and monuments scale
+  // their costs by age; units did not — so as the economy grew exponentially,
+  // armies became effectively free (at the space age you could afford ~8.9
+  // BILLION of the priciest unit). Scale them the same way everything else
+  // scales, so military spending stays a real decision at every age.
+  const buyerAge = (db.prepare("SELECT current_age FROM countries WHERE id = ?").get(countryId) as
+    | { current_age: string }
+    | undefined)?.current_age ?? "stone";
+  const totalCost = unit.cost_money * quantity * ageMultiplier(buyerAge);
   if (country.money < totalCost) return { ok: false, error: "insufficient funds" };
 
   db.prepare("UPDATE countries SET money = money - ? WHERE id = ?").run(totalCost, countryId);
@@ -159,8 +169,10 @@ interface TargetCandidate {
 /** formulas.md §5.1 — matchmaking band, widened by the no-target streak timer. */
 export function getAttackTargets(countryId: number): TargetCandidate[] {
   const self = db
-    .prepare("SELECT power_score, no_target_streak_ticks FROM countries WHERE id = ?")
-    .get(countryId) as { power_score: number; no_target_streak_ticks: number } | undefined;
+    .prepare("SELECT power_score, no_target_streak_ticks, world_id FROM countries WHERE id = ?")
+    .get(countryId) as
+    | { power_score: number; no_target_streak_ticks: number; world_id: number | null }
+    | undefined;
   if (!self) return [];
 
   const windows = Math.floor(self.no_target_streak_ticks / 24);
@@ -170,13 +182,15 @@ export function getAttackTargets(countryId: number): TargetCandidate[] {
   const lowerBound = self.power_score * lowerMultiplier;
   const upperBound = self.power_score * upperMultiplier;
 
+  // Item 1: you can only ever attack countries on YOUR world.
   return db
     .prepare(
       `SELECT id, country_name, power_score, origin FROM countries
        WHERE id != ? AND is_attackable = 1 AND power_score BETWEEN ? AND ?
+         AND world_id IS ?
        ORDER BY power_score ASC`
     )
-    .all(countryId, lowerBound, upperBound) as unknown as TargetCandidate[];
+    .all(countryId, lowerBound, upperBound, self.world_id) as unknown as TargetCandidate[];
 }
 
 /** Called once per tick for every country — tracks the widening-band timer. */
@@ -295,8 +309,12 @@ export function resolveAttack(attackerId: number, defenderId: number): BattleRes
 
     anyEngagement = true;
     const defenderUnits = summarizeUnits(defenderId, "defence", domain);
-    const effectiveDefence = Math.max(1, defenderUnits.effectivePower);
-    const combatRatio = attackerUnits.effectivePower / effectiveDefence;
+    const attackerMilTech = (db.prepare("SELECT military_tech FROM countries WHERE id = ?").get(attackerId) as { military_tech: number } | undefined)?.military_tech ?? 1;
+    const defenderMilTech = (db.prepare("SELECT military_tech FROM countries WHERE id = ?").get(defenderId) as { military_tech: number } | undefined)?.military_tech ?? 1;
+    const defenderGroupBonus = 1 + getGroupBenefits(defenderId).military_defence_bonus_pct / 100;
+    const effectiveAttack = attackerUnits.effectivePower * attackerMilTech;
+    const effectiveDefence = Math.max(1, defenderUnits.effectivePower * defenderMilTech * defenderGroupBonus);
+    const combatRatio = effectiveAttack / effectiveDefence;
     combatRatios.push(combatRatio);
 
     const attackerCasualtyRate = clamp01(
@@ -398,7 +416,17 @@ export function launchWmd(attackerId: number, defenderId: number, unitKey: strin
   // as direct population loss, a Soil hit (nuclear winter), and a
   // Contamination spike — not run through the normal combat-ratio formula,
   // since a WMD is meant to bypass conventional defence entirely.
-  const populationLoss = Math.round(unit.attack_stat * 2);
+  // Population loss must be PROPORTIONAL. It used to be `attack_stat * 2`, an
+  // absolute head count balanced for the old 1,000-person countries — after the
+  // population rescale a Fire Bomb killed 0.1% of a starting country and
+  // 0.0003% of a space-age one, i.e. nothing. A strike is now devastating
+  // (~20% of the population for a Fire Bomb) but never an instant win.
+  const defender = db
+    .prepare("SELECT population FROM countries WHERE id = ?")
+    .get(defenderId) as { population: number } | undefined;
+  const targetPop = defender?.population ?? 0;
+  const lossFraction = Math.min(0.35, unit.attack_stat / 2500);
+  const populationLoss = Math.round(targetPop * lossFraction);
   const soilDamage = Math.min(0.3, unit.attack_stat / 2000);
   const contaminationSpike = Math.min(100, unit.attack_stat / 5);
 

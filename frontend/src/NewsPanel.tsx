@@ -26,7 +26,7 @@ export function NewsPanel({ country, refreshKey }: { country: Country; refreshKe
   async function handleSubmit() {
     if (!title.trim() || !body.trim()) return;
     const r = await submitNews(country.id, title, body);
-    setNotice(r.ok ? "Submitted — pending staff review." : r.error ?? "Failed");
+    setNotice(r.ok ? "Posted!" : r.error ?? "Failed");
     setTitle("");
     setBody("");
   }
@@ -50,8 +50,11 @@ export function NewsPanel({ country, refreshKey }: { country: Country; refreshKe
 
       <div className="pt-4 border-t border-white/5">
         <h3 className="text-xs uppercase tracking-wide text-[var(--text-muted)] mb-2">
-          Submit a Post (requires staff approval)
+          Post a Message
         </h3>
+        <p className="text-[11px] text-[var(--text-muted)] mb-2">
+          Posts appear instantly. No links, emails, spam or profanity, please.
+        </p>
         <div className="space-y-2">
           <input
             value={title}

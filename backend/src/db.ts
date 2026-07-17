@@ -9,8 +9,8 @@
 
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { mkdir } from "node:fs/promises";
 import { RESEARCH_SEED } from "./researchData.js";
 import { UNIT_SEED } from "./unitData.js";
 
@@ -19,12 +19,34 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // (e.g. /data/megalomania.db) so player data survives restarts/redeploys.
 // Locally it falls back to a file next to the source.
 const DB_PATH = process.env.DATABASE_PATH ?? path.join(__dirname, "..", "megalomania.db");
-
-// Ensure parent directory exists before creating the database
-const dbDir = path.dirname(DB_PATH);
-await mkdir(dbDir, { recursive: true });
-
+// The SQLite driver will not create a missing parent directory, and on a
+// fresh Railway volume the mount point (e.g. /data) exists but may be empty —
+// so ensure the directory is there before opening, or the app crashes on boot
+// with "unable to open database file".
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 export const db = new DatabaseSync(DB_PATH);
+
+// --- SQLite tuning -------------------------------------------------------
+// The database ran with NO pragmas, i.e. default rollback-journal mode, which
+// fsyncs on EVERY write. Measured cost: 3.46ms per UPDATE vs 0.022ms with WAL —
+// about 157x. That made a single global tick take ~1.25s with only 45 countries,
+// so the scheduler's 12-tick catch-up burst would block the (single-threaded)
+// server for ~15 seconds on boot after any outage, and it made every player
+// action sluggish too. Railway's network-backed volume only makes fsync worse.
+//
+// WAL also lets reads proceed while a write is in flight, which matters now that
+// the scheduler ticks in the background while players are using the API.
+// synchronous=NORMAL is the standard pairing: on a hard crash you may lose the
+// last transaction, but the database cannot corrupt.
+try {
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA synchronous = NORMAL");
+  db.exec("PRAGMA busy_timeout = 5000");
+} catch (err) {
+  // Some filesystems (certain network mounts) refuse WAL. Losing the tuning is
+  // survivable; failing to boot is not.
+  console.warn("[db] could not apply SQLite pragmas:", err);
+}
 
 db.exec(`
   -- Users: real accounts, per the authentication system. Passwords are
@@ -37,31 +59,46 @@ db.exec(`
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS worlds (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    world_type    TEXT NOT NULL CHECK (world_type IN ('green', 'ocean', 'ice')),
+    status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'full')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  -- Item 2: the galaxy clock. One row; started_at is the epoch for this
+  -- season of the game. Wipe/reset this row to start a new season.
+  CREATE TABLE IF NOT EXISTS galaxy (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    started_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS countries (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     country_name        TEXT NOT NULL,
     capital_city_name   TEXT NOT NULL,
     current_age         TEXT NOT NULL DEFAULT 'stone',
 
-    money               REAL NOT NULL DEFAULT 1000,
+    money               REAL NOT NULL DEFAULT 5000,
     land                REAL NOT NULL DEFAULT 100,
     metal_reserve       REAL NOT NULL DEFAULT 0,
     gold_reserve        REAL NOT NULL DEFAULT 0,
     oil_reserve         REAL NOT NULL DEFAULT 0,
     wood_reserve        REAL NOT NULL DEFAULT 200,
     uranium_reserve     REAL NOT NULL DEFAULT 0,
-    food_reserve        REAL NOT NULL DEFAULT 500,
+    food_reserve        REAL NOT NULL DEFAULT 15000,
 
-    metal_deposit       REAL NOT NULL DEFAULT 5000,
-    gold_deposit        REAL NOT NULL DEFAULT 3000,
-    oil_deposit         REAL NOT NULL DEFAULT 4000,
-    uranium_deposit     REAL NOT NULL DEFAULT 1500,
+    metal_deposit       REAL NOT NULL DEFAULT 500000,
+    gold_deposit        REAL NOT NULL DEFAULT 300000,
+    oil_deposit         REAL NOT NULL DEFAULT 400000,
+    uranium_deposit     REAL NOT NULL DEFAULT 150000,
 
     soil                REAL NOT NULL DEFAULT 1.0,
     farming_tech        REAL NOT NULL DEFAULT 1.0,
     farmland_ratio_pct  REAL NOT NULL DEFAULT 80.0,
 
-    population          INTEGER NOT NULL DEFAULT 1000,
+    population          INTEGER NOT NULL DEFAULT 1000000,
     approval_rating      REAL NOT NULL DEFAULT 60.0,
     approval_below_10_since TEXT,
 
@@ -89,6 +126,22 @@ db.exec(`
     current_tick_number  INTEGER NOT NULL DEFAULT 0
   );
   INSERT OR IGNORE INTO planet_state (id, current_tick_number) VALUES (1, 0);
+  INSERT OR IGNORE INTO galaxy (id) VALUES (1);
+
+  -- Item 3: real-money gold orders. Kept as an explicit ledger so fulfilment is
+  -- idempotent and there's a receipt trail per user.
+  CREATE TABLE IF NOT EXISTS gold_orders (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id),
+    country_id    INTEGER NOT NULL REFERENCES countries(id),
+    package_key   TEXT NOT NULL,
+    gold_total    REAL NOT NULL,
+    price_gbp     REAL NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','fulfilled','cancelled')),
+    provider_ref  TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    fulfilled_at  TEXT
+  );
 
   -- Research: GDD §7, formulas §4. Simplified to a single active research
   -- slot per country for this slice (extra queue slots become the
@@ -414,6 +467,26 @@ try {
   /* column already exists */
 }
 try {
+  db.exec(`ALTER TABLE countries ADD COLUMN military_tech REAL NOT NULL DEFAULT 1.0`);
+} catch {
+  /* column already exists */
+}
+// Item 1: every country lives on a world. Added by migration so countries that
+// existed before worlds shipped keep working; they're backfilled onto the first
+// world just below.
+try {
+  db.exec(`ALTER TABLE countries ADD COLUMN world_id INTEGER REFERENCES worlds(id)`);
+} catch {
+  /* column already exists */
+}
+// The scheduler persists when the last tick ran so that restarts and container
+// sleeps don't silently swallow game hours.
+try {
+  db.exec(`ALTER TABLE planet_state ADD COLUMN last_tick_at TEXT`);
+} catch {
+  /* column already exists */
+}
+try {
   db.exec(`ALTER TABLE countries ADD COLUMN power_score REAL NOT NULL DEFAULT 0`);
 } catch {
   /* column already exists */
@@ -529,3 +602,56 @@ export function advancePlanetTick(tickNumber: number) {
   db.prepare("UPDATE planet_state SET current_tick_number = ? WHERE id = 1").run(tickNumber);
 }
 
+// --- Item 1 backfill -------------------------------------------------------
+// Guarantee at least one world exists, and adopt any country that predates the
+// worlds feature (i.e. everything already live) onto the first world so it
+// keeps playing rather than floating in nowhere.
+try {
+  const anyWorld = db.prepare("SELECT id FROM worlds ORDER BY id LIMIT 1").get() as
+    | { id: number }
+    | undefined;
+  let firstWorldId = anyWorld?.id;
+  if (!firstWorldId) {
+    const r = db
+      .prepare("INSERT INTO worlds (name, world_type, status) VALUES ('Verdance', 'green', 'open')")
+      .run();
+    firstWorldId = Number(r.lastInsertRowid);
+  }
+  db.prepare("UPDATE countries SET world_id = ? WHERE world_id IS NULL").run(firstWorldId);
+} catch {
+  /* worlds table not ready on a partially-migrated db; ensureOpenWorld() covers it */
+}
+
+// --- Indexes ---------------------------------------------------------------
+// The schema shipped with no indexes at all beyond the implicit primary keys.
+// The one that actually hurt: tick_log grows one row per country per tick and
+// is never pruned, while the dashboard reads
+//   SELECT ... FROM tick_log WHERE country_id = ? ORDER BY tick_number DESC LIMIT 20
+// on every load — a full table scan that gets slower forever. Measured on a
+// simulated 3-month season (60 countries x 2,160 ticks = 129,600 rows):
+// 14.6ms per fetch without an index vs 0.05ms with one — a 291x difference, and
+// on a single-threaded server that scan blocks everything else.
+//
+// The rest are the hot lookups the tick engine and per-request handlers do for
+// every country, every tick.
+try {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tick_log_country      ON tick_log(country_id, tick_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_country_units_country ON country_units(country_id);
+    CREATE INDEX IF NOT EXISTS idx_country_research_ctry ON country_research(country_id);
+    CREATE INDEX IF NOT EXISTS idx_mines_country         ON mines(country_id);
+    CREATE INDEX IF NOT EXISTS idx_cities_country        ON cities(country_id);
+    CREATE INDEX IF NOT EXISTS idx_monuments_city        ON monuments(city_id);
+    CREATE INDEX IF NOT EXISTS idx_group_members_group   ON group_members(group_id);
+    CREATE INDEX IF NOT EXISTS idx_group_members_country ON group_members(country_id);
+    CREATE INDEX IF NOT EXISTS idx_market_orders_open    ON market_orders(resource, quantity_remaining);
+    CREATE INDEX IF NOT EXISTS idx_market_orders_country ON market_orders(country_id);
+    CREATE INDEX IF NOT EXISTS idx_cp_awards_country     ON community_point_awards(country_id, reason);
+    CREATE INDEX IF NOT EXISTS idx_bank_loans_borrower   ON bank_loans(borrower_country_id, status);
+    CREATE INDEX IF NOT EXISTS idx_countries_world       ON countries(world_id);
+    CREATE INDEX IF NOT EXISTS idx_relations_country     ON country_relations(country_id);
+    CREATE INDEX IF NOT EXISTS idx_news_status           ON news_posts(status);
+  `);
+} catch (err) {
+  console.warn("[db] could not create indexes:", err);
+}

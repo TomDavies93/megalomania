@@ -5,6 +5,7 @@
 // the schema), but can be a MEMBER of any number of groups.
 
 import { db } from "./db.js";
+import { sameWorld } from "./worlds.js";
 
 export type GroupType = "trade" | "bank" | "military" | "space";
 
@@ -30,6 +31,14 @@ export function setRelation(
   relationType: "ally" | "enemy"
 ): { ok: boolean; error?: string } {
   if (countryId === relatedCountryId) return { ok: false, error: "cannot set a relation with yourself" };
+
+  const target = db.prepare("SELECT id FROM countries WHERE id = ?").get(relatedCountryId);
+  if (!target) return { ok: false, error: "country not found" };
+
+  // Item 1: diplomacy is per-world.
+  if (!sameWorld(countryId, relatedCountryId)) {
+    return { ok: false, error: "that country is on another world" };
+  }
 
   db.prepare(
     `INSERT INTO country_relations (country_id, related_country_id, relation_type)
@@ -129,6 +138,13 @@ export function createGroup(
 }
 
 export function joinGroup(groupId: number, countryId: number): { ok: boolean; error?: string } {
+  // Item 1: groups are per-world — you can't ally with another world.
+  const leader = db
+    .prepare("SELECT leader_country_id FROM groups WHERE id = ?")
+    .get(groupId) as { leader_country_id: number } | undefined;
+  if (leader && !sameWorld(leader.leader_country_id, countryId)) {
+    return { ok: false, error: "that group is on another world" };
+  }
   const existing = db
     .prepare("SELECT id FROM group_members WHERE group_id = ? AND country_id = ?")
     .get(groupId, countryId);
@@ -179,4 +195,89 @@ export function getCountryGroups(countryId: number): GroupSummary[] {
        WHERE gm.country_id = ?`
     )
     .all(countryId) as unknown as GroupSummary[];
+}
+
+// --- Group benefits (item 18) -------------------------------------------
+// Group membership now confers a real, stacking-capped bonus so that
+// founding/joining groups actually matters:
+//   trade   -> reduced market trading fees
+//   bank    -> ability to borrow (already gated elsewhere) + interest relief
+//   military-> defensive strength bonus
+//   space   -> research output bonus
+// Bonuses scale slightly with group size (bigger alliances are stronger),
+// capped so they never dominate.
+
+export interface GroupBenefits {
+  trade_fee_discount_pct: number; // % off market fees
+  military_defence_bonus_pct: number; // % added to defensive strength
+  research_bonus_pct: number; // % added to research output
+  in_bank_group: boolean;
+  descriptions: string[];
+}
+
+export function getGroupBenefits(countryId: number): GroupBenefits {
+  // Scale by DISTINCT OWNERS, not raw member count. A player may run several
+  // countries (a deliberate feature), and counting rows let one user pad their
+  // own group with their own alts to reach the maximum bonus with no real
+  // allies. Counting owners keeps "bigger alliances are stronger" honest.
+  const groups = db
+    .prepare(
+      `SELECT g.group_type,
+              (SELECT COUNT(DISTINCT c.owner_user_id)
+                 FROM group_members gm2 JOIN countries c ON c.id = gm2.country_id
+                WHERE gm2.group_id = g.id) as member_count
+       FROM group_members gm JOIN groups g ON g.id = gm.group_id
+       WHERE gm.country_id = ?`
+    )
+    .all(countryId) as unknown as { group_type: GroupType; member_count: number }[];
+
+  const benefits: GroupBenefits = {
+    trade_fee_discount_pct: 0,
+    military_defence_bonus_pct: 0,
+    research_bonus_pct: 0,
+    in_bank_group: false,
+    descriptions: [],
+  };
+
+  for (const g of groups) {
+    // size factor: +1 per extra member beyond the leader, capped.
+    const sizeFactor = Math.min(5, Math.max(1, g.member_count));
+    switch (g.group_type) {
+      case "trade": {
+        const v = Math.min(15, 3 * sizeFactor);
+        benefits.trade_fee_discount_pct = Math.max(benefits.trade_fee_discount_pct, v);
+        benefits.descriptions.push(`Trade group: ${v}% off market fees`);
+        break;
+      }
+      case "military": {
+        const v = Math.min(20, 4 * sizeFactor);
+        benefits.military_defence_bonus_pct = Math.max(benefits.military_defence_bonus_pct, v);
+        benefits.descriptions.push(`Military group: +${v}% defensive strength`);
+        break;
+      }
+      case "space": {
+        const v = Math.min(20, 4 * sizeFactor);
+        benefits.research_bonus_pct = Math.max(benefits.research_bonus_pct, v);
+        benefits.descriptions.push(`Space coalition: +${v}% research output`);
+        break;
+      }
+      case "bank": {
+        benefits.in_bank_group = true;
+        benefits.descriptions.push("Bank group: able to borrow from the group treasury");
+        break;
+      }
+    }
+  }
+
+  return benefits;
+}
+
+/** Human-readable description of what each group type does, for the UI. */
+export function getGroupTypeInfo() {
+  return [
+    { type: "trade", benefit: "Reduces market trading fees for all members (scales with size)." },
+    { type: "bank", benefit: "Lets members borrow money via loans. Unlocks in the iron age." },
+    { type: "military", benefit: "Boosts every member's defensive strength (scales with size)." },
+    { type: "space", benefit: "Boosts every member's research output. Unlocks in the space age." },
+  ];
 }

@@ -12,13 +12,39 @@ interface CountUpProps {
   decimals?: number;
   suffix?: string;
   className?: string;
+  /** Abbreviate large values (12.3M, 1.4B) so they fit narrow mobile cards.
+   *  The economy scales exponentially into the billions, so the raw
+   *  toLocaleString form overflows a 3-column mobile grid badly. */
+  compact?: boolean;
 }
 
 function easeOutCubic(t: number) {
   return 1 - Math.pow(1 - t, 3);
 }
 
-export function CountUp({ value, decimals = 0, suffix = "", className = "" }: CountUpProps) {
+function formatValue(v: number, decimals: number, compact: boolean): string {
+  if (!Number.isFinite(v)) return "0";
+  if (!compact) {
+    return v.toLocaleString(undefined, {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    });
+  }
+  const abs = Math.abs(v);
+  if (abs >= 1e12) return `${(v / 1e12).toFixed(1)}T`;
+  if (abs >= 1e9) return `${(v / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (abs >= 1e4) return `${Math.round(v / 1e3).toLocaleString()}k`;
+  // Below 10k, show the real number — but drop cosmetic decimals once we're
+  // into the thousands so "4,320.00" can't overflow either.
+  if (abs >= 1e3) return Math.round(v).toLocaleString();
+  return v.toLocaleString(undefined, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+export function CountUp({ value, decimals = 0, suffix = "", className = "", compact = false }: CountUpProps) {
   const [display, setDisplay] = useState(value);
   const [pulsing, setPulsing] = useState(false);
   const displayRef = useRef(value); // tracks the currently-shown value across frames
@@ -56,11 +82,15 @@ export function CountUp({ value, decimals = 0, suffix = "", className = "" }: Co
   }, [value]);
 
   return (
-    <span className={`${className} ${pulsing ? "pulse-on-change rounded-lg px-1" : ""}`}>
-      {display.toLocaleString(undefined, {
-        minimumFractionDigits: decimals,
-        maximumFractionDigits: decimals,
-      })}
+    <span
+      className={`${className} ${pulsing ? "pulse-on-change rounded-lg px-1" : ""}`}
+      title={
+        compact
+          ? `${value.toLocaleString(undefined, { maximumFractionDigits: decimals })}${suffix}`
+          : undefined
+      }
+    >
+      {formatValue(display, decimals, compact)}
       {suffix}
     </span>
   );

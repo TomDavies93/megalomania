@@ -13,6 +13,7 @@ import {
   sendCountryMessage,
   getAllGroups,
   getCountryGroups,
+  getGroupBenefits,
   createGroup,
   joinGroup,
   listCountries,
@@ -27,6 +28,7 @@ export function DiplomacyPanel({ country, refreshKey }: { country: Country; refr
   const [myGroups, setMyGroups] = useState<GroupSummary[]>([]);
   const [browseGroups, setBrowseGroups] = useState<GroupSummary[]>([]);
   const [browseType, setBrowseType] = useState<(typeof GROUP_TYPES)[number]>("trade");
+  const [groupBenefits, setGroupBenefits] = useState<any>(null);
 
   const [messageTarget, setMessageTarget] = useState<number | null>(null);
   const [messageBody, setMessageBody] = useState("");
@@ -47,6 +49,7 @@ export function DiplomacyPanel({ country, refreshKey }: { country: Country; refr
     setAllCountries(countries.filter((c) => c.id !== country.id));
     setMyGroups(mine);
     setBrowseGroups(browse);
+    getGroupBenefits(country.id).then(setGroupBenefits).catch(() => {});
   }
 
   useEffect(() => {
@@ -193,6 +196,21 @@ export function DiplomacyPanel({ country, refreshKey }: { country: Country; refr
           </div>
         )}
 
+        {groupBenefits && groupBenefits.descriptions.length > 0 && (
+          <div className="mb-3 rounded-xl bg-[var(--accent-secondary)]/10 border border-[var(--accent-secondary)]/20 px-3 py-2">
+            <div className="text-[11px] uppercase tracking-wide text-[var(--text-muted)] mb-1">
+              Active group benefits
+            </div>
+            <ul className="space-y-0.5">
+              {groupBenefits.descriptions.map((d: string, i: number) => (
+                <li key={i} className="text-xs text-[var(--text-primary)]">
+                  • {d}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <div className="flex gap-2 mb-3">
           <select
             value={newGroupType}
@@ -219,6 +237,12 @@ export function DiplomacyPanel({ country, refreshKey }: { country: Country; refr
           </button>
         </div>
 
+        <p className="text-[11px] text-[var(--text-muted)] mb-3">
+          {newGroupType === "trade" && "Trade groups reduce market fees for all members."}
+          {newGroupType === "bank" && "Bank groups let members borrow money via loans (iron age+)."}
+          {newGroupType === "military" && "Military groups boost every member's defensive strength."}
+          {newGroupType === "space" && "Space coalitions boost every member's research output (space age)."}
+        </p>
         <div className="flex gap-2 mb-2 text-xs">
           <span className="text-[var(--text-muted)]">Browse:</span>
           {GROUP_TYPES.map((t) => (

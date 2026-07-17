@@ -4,59 +4,53 @@
 // specific to the current country, so it doesn't need onChanged wiring.
 
 import { useEffect, useState } from "react";
-import { getWorldCountries, getWorldGroups, getWorldRecords, getWorldWars, getWorldHistory } from "./api";
+import { getWorldCountries, getWorldGroups, getWorldRecords, getWorldWars, getWorldTotals } from "./api";
 
-export function WorldPanel({ refreshKey }: { refreshKey: number }) {
+export function WorldPanel({ refreshKey, worldId }: { refreshKey: number; worldId?: number }) {
   const [countries, setCountries] = useState<any[]>([]);
   const [sort, setSort] = useState("land");
   const [groups, setGroups] = useState<any[]>([]);
   const [records, setRecords] = useState<any>(null);
   const [wars, setWars] = useState<any[]>([]);
-  const [history, setHistory] = useState<any[]>([]);
+  const [totals, setTotals] = useState<any>(null);
 
   async function refresh() {
-    const [c, g, r, w, h] = await Promise.all([
-      getWorldCountries(sort),
+    const [c, g, r, w, t] = await Promise.all([
+      getWorldCountries(sort, worldId),
       getWorldGroups(),
-      getWorldRecords(),
+      getWorldRecords(worldId),
       getWorldWars(),
-      getWorldHistory(),
+      getWorldTotals(worldId),
     ]);
     setCountries(c);
     setGroups(g);
     setRecords(r);
     setWars(w);
-    setHistory(h);
+    setTotals(t);
   }
 
   useEffect(() => {
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sort, refreshKey]);
-
-  const latestHistory = history[history.length - 1];
+  }, [sort, refreshKey, worldId]);
 
   return (
     <section className="bg-[var(--bg-panel)]/60 rounded-2xl p-6 border border-white/5 space-y-6">
       <h2 className="text-sm uppercase tracking-wide text-[var(--text-muted)]">World</h2>
 
-      {latestHistory && (
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+      {totals && (
+        <div className="grid grid-cols-3 gap-3 text-xs">
           <div className="bg-black/10 rounded-lg px-3 py-2">
             <div className="text-[var(--text-muted)]">Total Population</div>
-            <div className="text-sm font-medium">{latestHistory.total_population.toLocaleString()}</div>
+            <div className="text-sm font-medium">{totals.total_population.toLocaleString()}</div>
           </div>
           <div className="bg-black/10 rounded-lg px-3 py-2">
             <div className="text-[var(--text-muted)]">Total Land</div>
-            <div className="text-sm font-medium">{latestHistory.total_land.toFixed(0)}</div>
+            <div className="text-sm font-medium">{totals.total_land.toLocaleString()}</div>
           </div>
           <div className="bg-black/10 rounded-lg px-3 py-2">
             <div className="text-[var(--text-muted)]">Countries</div>
-            <div className="text-sm font-medium">{latestHistory.total_countries}</div>
-          </div>
-          <div className="bg-black/10 rounded-lg px-3 py-2">
-            <div className="text-[var(--text-muted)]">Total Military Power</div>
-            <div className="text-sm font-medium">{latestHistory.total_military_power.toFixed(0)}</div>
+            <div className="text-sm font-medium">{totals.total_countries}</div>
           </div>
         </div>
       )}
@@ -75,15 +69,28 @@ export function WorldPanel({ refreshKey }: { refreshKey: number }) {
           </select>
         </div>
         <ul className="space-y-1">
-          {countries.map((c, i) => (
-            <li key={c.id} className="text-xs bg-black/10 rounded-lg px-3 py-2 flex justify-between">
-              <span>
-                #{i + 1} {c.country_name}{" "}
-                {c.origin === "ai_neutral_pool" && <span className="text-[var(--accent-secondary)]">(AI)</span>}
-              </span>
-              <span className="text-[var(--text-muted)] capitalize">{c.current_age}</span>
-            </li>
-          ))}
+          {countries.map((c, i) => {
+            const metric =
+              sort === "money"
+                ? Math.round(c.money).toLocaleString()
+                : sort === "population"
+                ? Math.round(c.population).toLocaleString()
+                : Math.round(c.land).toLocaleString();
+            const metricLabel = sort === "money" ? "gold" : sort === "population" ? "pop" : "land";
+            return (
+              <li key={c.id} className="text-xs bg-black/10 rounded-lg px-3 py-2 flex justify-between">
+                <span>
+                  #{i + 1} {c.country_name}{" "}
+                  {c.origin === "ai_neutral_pool" && (
+                    <span className="text-[var(--accent-secondary)]">(AI)</span>
+                  )}
+                </span>
+                <span className="text-[var(--text-muted)]">
+                  {metric} {metricLabel} · <span className="capitalize">{c.current_age}</span>
+                </span>
+              </li>
+            );
+          })}
         </ul>
       </div>
 
@@ -107,7 +114,6 @@ export function WorldPanel({ refreshKey }: { refreshKey: number }) {
           <RecordList title="Biggest (Land)" items={records.biggest} valueKey="land" />
           <RecordList title="Richest" items={records.richest} valueKey="money" />
           <RecordList title="Most Populated" items={records.mostPopulated} valueKey="population" />
-          <RecordList title="Strongest" items={records.strongest} valueKey="power_score" />
           <div>
             <h4 className="text-xs text-[var(--text-muted)] mb-1">Top Monuments</h4>
             <ul className="space-y-1">

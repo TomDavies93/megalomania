@@ -11,6 +11,7 @@
 // mistaken for a production-ready default.
 
 import bcrypt from "bcryptjs";
+import { cleanName } from "./validation.js";
 import jwt from "jsonwebtoken";
 import { db } from "./db.js";
 
@@ -30,7 +31,8 @@ export function signup(
 ): { ok: boolean; error?: string; token?: string; user?: AuthUser } {
   if (!email.includes("@")) return { ok: false, error: "a valid email is required" };
   if (password.length < 8) return { ok: false, error: "password must be at least 8 characters" };
-  if (!displayName.trim()) return { ok: false, error: "display name is required" };
+  const nameCheck = cleanName(displayName, "display name");
+  if (!nameCheck.ok) return { ok: false, error: nameCheck.error };
 
   const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email.toLowerCase());
   if (existing) return { ok: false, error: "an account with this email already exists" };
@@ -38,12 +40,12 @@ export function signup(
   const passwordHash = bcrypt.hashSync(password, 10);
   const result = db
     .prepare("INSERT INTO users (email, password_hash, display_name) VALUES (?, ?, ?)")
-    .run(email.toLowerCase(), passwordHash, displayName.trim());
+    .run(email.toLowerCase(), passwordHash, nameCheck.value);
 
   const user: AuthUser = {
     id: Number(result.lastInsertRowid),
     email: email.toLowerCase(),
-    display_name: displayName.trim(),
+    display_name: nameCheck.value,
   };
   const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: TOKEN_EXPIRY });
 

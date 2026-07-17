@@ -84,6 +84,8 @@ export interface ResearchListEntry {
   cost_research_points: number;
   status: string;
   progress_points: number;
+  prerequisite_keys: string[];
+  effect_json: Record<string, number>;
 }
 
 export function getResearchList(countryId: number): ResearchListEntry[] {
@@ -93,15 +95,33 @@ export function getResearchList(countryId: number): ResearchListEntry[] {
   const rows = db
     .prepare(
       `SELECT ri.key, ri.display_name, ri.category, ri.age_tier, ri.cost_research_points,
+              ri.prerequisite_keys, ri.effect_json,
               cr.status, cr.progress_points
        FROM country_research cr
        JOIN research_items ri ON ri.id = cr.research_item_id
        WHERE cr.country_id = ?
        ORDER BY ri.age_tier, ri.cost_research_points`
     )
-    .all(countryId) as unknown as ResearchListEntry[];
+    .all(countryId) as unknown as (Omit<ResearchListEntry, "prerequisite_keys" | "effect_json"> & {
+    prerequisite_keys: string;
+    effect_json: string;
+  })[];
 
-  return rows;
+  // Parse the JSON-encoded columns so the UI can show prerequisites and what
+  // each research actually does.
+  return rows.map((r) => ({
+    ...r,
+    prerequisite_keys: safeParse<string[]>(r.prerequisite_keys, []),
+    effect_json: safeParse<Record<string, number>>(r.effect_json, {}),
+  }));
+}
+
+function safeParse<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export function startResearch(countryId: number, key: string): { ok: boolean; error?: string } {
@@ -201,6 +221,12 @@ function applyEffects(countryId: number, effects: Record<string, number>) {
     db.prepare(
       "UPDATE countries SET research_output_bonus = research_output_bonus + ? WHERE id = ?"
     ).run(effects.research_output_bonus, countryId);
+  }
+  if (effects.military_tech_bonus) {
+    db.prepare("UPDATE countries SET military_tech = military_tech + ? WHERE id = ?").run(
+      effects.military_tech_bonus,
+      countryId
+    );
   }
 }
 

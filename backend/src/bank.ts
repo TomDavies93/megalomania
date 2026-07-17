@@ -5,15 +5,53 @@
 // on remaining_balance each tick. No fixed term — repay any time.
 
 import { db } from "./db.js";
+import { ageMultiplier } from "./formulas.js";
+
+// The interest rate is set by the HOUSE, never by the caller. It used to come
+// straight from the request body, so a borrower could pass 0 — which meant the
+// balance never grew, the 3x-principal default never triggered, and the whole
+// enforcement mechanism below was dead code.
+export const LOAN_INTEREST_RATE_PCT = 8;
+
+// A bank group of one is just you lending to yourself. Require a real
+// counterparty.
+const MIN_BANK_GROUP_MEMBERS = 2;
+
+/**
+ * How much a country can borrow: roughly 10 ticks of its own tax revenue, with
+ * an age-scaled floor so a low-tax country can still borrow something. Loans
+ * used to be UNCAPPED — a player could mint a trillion in one call.
+ */
+export function maxLoanFor(countryId: number): number {
+  const c = db
+    .prepare(
+      "SELECT population, current_age, tax_rate_pct, education_spend_pct, business_tech FROM countries WHERE id = ?"
+    )
+    .get(countryId) as
+    | {
+        population: number;
+        current_age: string;
+        tax_rate_pct: number;
+        education_spend_pct: number;
+        business_tech: number;
+      }
+    | undefined;
+  if (!c) return 0;
+  const mult = ageMultiplier(c.current_age);
+  const avgWage = 0.5 * mult * (1 + (c.education_spend_pct / 100) * 0.8) * c.business_tech;
+  const taxPerTick = c.population * avgWage * (c.tax_rate_pct / 100);
+  const floor = 10000 * mult;
+  const cap = Math.max(floor, taxPerTick * 10);
+  return Math.round(cap);
+}
 
 export function issueLoan(
   lenderGroupId: number,
   borrowerCountryId: number,
   principal: number,
-  interestRatePct: number
+  _ignoredInterestRatePct?: number
 ): { ok: boolean; error?: string } {
   if (!Number.isFinite(principal) || principal <= 0) return { ok: false, error: "principal must be positive" };
-  if (!Number.isFinite(interestRatePct) || interestRatePct < 0) return { ok: false, error: "interest rate must be non-negative" };
 
   const group = db.prepare("SELECT group_type FROM groups WHERE id = ?").get(lenderGroupId) as
     | { group_type: string }
@@ -26,10 +64,41 @@ export function issueLoan(
     .get(lenderGroupId, borrowerCountryId);
   if (!isMember) return { ok: false, error: "borrower must be a member of the lending bank group" };
 
+  // Distinct OWNERS, not member rows — otherwise a player spins up an alt
+  // country, joins their own bank group, and self-lends anyway.
+  const owners = (db
+    .prepare(
+      `SELECT COUNT(DISTINCT c.owner_user_id) as count
+         FROM group_members gm JOIN countries c ON c.id = gm.country_id
+        WHERE gm.group_id = ?`
+    )
+    .get(lenderGroupId) as { count: number }).count;
+  if (owners < MIN_BANK_GROUP_MEMBERS) {
+    return {
+      ok: false,
+      error: `a bank group needs at least ${MIN_BANK_GROUP_MEMBERS} different players before it can lend`,
+    };
+  }
+
+  const existing = db
+    .prepare("SELECT id FROM bank_loans WHERE borrower_country_id = ? AND status = 'active'")
+    .get(borrowerCountryId);
+  if (existing) return { ok: false, error: "you already have an active loan — repay it first" };
+
+  const defaulted = db
+    .prepare("SELECT id FROM bank_loans WHERE borrower_country_id = ? AND status = 'defaulted'")
+    .get(borrowerCountryId);
+  if (defaulted) return { ok: false, error: "you have defaulted on a previous loan and cannot borrow again" };
+
+  const cap = maxLoanFor(borrowerCountryId);
+  if (principal > cap) {
+    return { ok: false, error: `loan too large — your credit limit is ${Math.round(cap).toLocaleString()}` };
+  }
+
   db.prepare(
     `INSERT INTO bank_loans (lender_group_id, borrower_country_id, principal, interest_rate_pct, remaining_balance)
      VALUES (?, ?, ?, ?, ?)`
-  ).run(lenderGroupId, borrowerCountryId, principal, interestRatePct, principal);
+  ).run(lenderGroupId, borrowerCountryId, principal, LOAN_INTEREST_RATE_PCT, principal);
 
   db.prepare("UPDATE countries SET money = money + ? WHERE id = ?").run(principal, borrowerCountryId);
 

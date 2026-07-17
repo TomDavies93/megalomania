@@ -11,6 +11,7 @@
 //     (formulas §6.1).
 
 import { db } from "./db.js";
+import { sameWorld } from "./worlds.js";
 
 type TradeableResource = "land" | "metal" | "gold" | "oil" | "wood" | "uranium" | "food";
 
@@ -222,15 +223,24 @@ export function cancelOrder(
   return { ok: true };
 }
 
-export function listOpenOrders(resource?: TradeableResource) {
-  const where = resource ? "WHERE mo.resource = ? AND mo.quantity_remaining > 0" : "WHERE mo.quantity_remaining > 0";
-  const params = resource ? [resource] : [];
+export function listOpenOrders(resource?: TradeableResource, worldId?: number | null) {
+  // Item 1: markets are per-world — you can't trade across the galaxy.
+  const clauses = ["mo.quantity_remaining > 0"];
+  const params: any[] = [];
+  if (resource) {
+    clauses.push("mo.resource = ?");
+    params.push(resource);
+  }
+  if (worldId !== undefined) {
+    clauses.push("c.world_id IS ?");
+    params.push(worldId);
+  }
   return db
     .prepare(
-      `SELECT mo.id, mo.resource, mo.quantity_remaining, mo.price_per_unit, mo.created_at,
-              c.id as seller_id, c.country_name as seller_name
+      `SELECT mo.id, mo.resource, mo.quantity_remaining, mo.price_per_unit, mo.country_id,
+              c.country_name
        FROM market_orders mo JOIN countries c ON c.id = mo.country_id
-       ${where}
+       WHERE ${clauses.join(" AND ")}
        ORDER BY mo.price_per_unit ASC`
     )
     .all(...params);
@@ -254,6 +264,12 @@ export function buyFromOrder(
     | undefined;
   if (!order || order.quantity_remaining <= 0) return { ok: false, error: "order not available" };
   if (order.country_id === buyerCountryId) return { ok: false, error: "cannot buy your own order" };
+
+  // Item 1: buyer and seller must share a world.
+  const worlds = db
+    .prepare("SELECT (SELECT world_id FROM countries WHERE id = ?) as a, (SELECT world_id FROM countries WHERE id = ?) as b")
+    .get(buyerCountryId, order.country_id) as { a: number | null; b: number | null };
+  if (worlds.a !== worlds.b) return { ok: false, error: "that order is on another world" };
   if (quantity > order.quantity_remaining) return { ok: false, error: "not enough quantity remaining in this order" };
 
   const cost = quantity * order.price_per_unit;
@@ -288,6 +304,11 @@ export function transferDirect(
   resourceOrMoney: TradeableResource | "money",
   amount: number
 ): { ok: boolean; error?: string } {
+  // Item 1: resources cannot cross worlds — otherwise a player with countries
+  // on several worlds could funnel everything to one of them.
+  if (!sameWorld(fromCountryId, toCountryId)) {
+    return { ok: false, error: "that country is on another world" };
+  }
   if (!Number.isFinite(amount) || amount <= 0) return { ok: false, error: "amount must be positive" };
   if (fromCountryId === toCountryId) return { ok: false, error: "cannot transfer to yourself" };
 

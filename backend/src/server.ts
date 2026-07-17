@@ -12,6 +12,10 @@
 import express from "express";
 import cors from "cors";
 import { db } from "./db.js";
+import { cleanName } from "./validation.js";
+import { startScheduler, secondsUntilNextTick, TICK_INTERVAL_MS } from "./scheduler.js";
+import { listWorlds, getWorld, getGalaxyDay, getOpenWorldId, canJoinWorld } from "./worlds.js";
+import { listPackages, beginCheckout, getOrders } from "./purchases.js";
 import { runGlobalTick } from "./tickEngine.js";
 import { signup, login, getUserById } from "./auth.js";
 import { attachUser, requireAuth, assertOwnsCountry, assertOwnsCountryId } from "./authMiddleware.js";
@@ -29,6 +33,8 @@ import {
   leaveGroup,
   listGroups,
   getCountryGroups,
+  getGroupBenefits,
+  getGroupTypeInfo,
   type GroupType,
 } from "./diplomacy.js";
 import {
@@ -43,8 +49,8 @@ import {
   getTransactions,
 } from "./trade.js";
 import { getMines, buildOrUpgradeMine } from "./mining.js";
-import { getJobs, assignWorkers } from "./jobs.js";
-import { issueLoan, repayLoan, getLoansForCountry } from "./bank.js";
+import { getJobs } from "./jobs.js";
+import { issueLoan, repayLoan, getLoansForCountry, maxLoanFor, LOAN_INTEREST_RATE_PCT } from "./bank.js";
 import {
   hasSpyingResearch,
   spyOnCountry,
@@ -65,8 +71,8 @@ import {
   getColonies,
   PROPULSION_DATA,
 } from "./space.js";
-import { createCapitalCity, getCities, buildCity, repairCity, getMonuments, buildMonument } from "./cities.js";
-import { listCountriesSorted, listGroupsSorted, getRecords, getActiveWars, getHistory } from "./world.js";
+import { createCapitalCity, getCities, buildCity, repairCity, getMonuments, buildMonument, getMonumentSizeOptions } from "./cities.js";
+import { listCountriesSorted, listGroupsSorted, getRecords, getActiveWars, getHistory, getWorldTotals } from "./world.js";
 import { submitPost, postSystemNews, getApprovedNews, getPendingNews, moderatePost } from "./news.js";
 import {
   awardPoints,
@@ -120,24 +126,77 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
 
 // --- Create a new country (must be logged in; you become its owner) ---
 app.post("/api/countries", requireAuth, (req, res) => {
-  const { country_name, capital_city_name } = req.body;
-  if (!country_name || !capital_city_name) {
-    return res.status(400).json({ error: "country_name and capital_city_name are required" });
-  }
+  const { country_name, capital_city_name, world_id } = req.body;
+  // These are shown on the public leaderboard, so they must be sane: trimmed,
+  // non-empty and bounded. Previously a 100k-character capital was accepted and
+  // a whitespace-only country name produced a blank entry for everyone.
+  const nameCheck = cleanName(country_name, "country name");
+  if (!nameCheck.ok) return res.status(400).json({ error: nameCheck.error });
+  const capitalCheck = cleanName(capital_city_name, "capital city name");
+  if (!capitalCheck.ok) return res.status(400).json({ error: capitalCheck.error });
+
+  // Item 1: you found your country ON a world. If none is given, drop into
+  // whichever world is currently accepting newcomers.
+  const worldId = world_id ? Number(world_id) : getOpenWorldId();
+  const joinable = canJoinWorld(worldId);
+  if (!joinable.ok) return res.status(400).json({ error: joinable.error });
 
   const soil = +(0.7 + Math.random() * 0.6).toFixed(4); // random 0.7-1.3, formulas §2.1
 
   const result = db
     .prepare(
-      `INSERT INTO countries (country_name, capital_city_name, soil, owner_user_id)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO countries (country_name, capital_city_name, soil, owner_user_id, world_id)
+       VALUES (?, ?, ?, ?, ?)`
     )
-    .run(country_name, capital_city_name, soil, req.userId!);
+    .run(nameCheck.value, capitalCheck.value, soil, req.userId!, worldId);
 
   createCapitalCity(Number(result.lastInsertRowid), capital_city_name);
 
   const country = db.prepare("SELECT * FROM countries WHERE id = ?").get(result.lastInsertRowid);
   res.status(201).json(country);
+});
+
+// --- Item 3: buying gold with real money ---
+app.get("/api/gold-packages", (_req, res) => {
+  res.json({ packages: listPackages(), payment_provider_configured: Boolean(process.env.STRIPE_SECRET_KEY) });
+});
+
+app.post("/api/gold-purchase/checkout", requireAuth, (req, res) => {
+  const { country_id, package_key } = req.body;
+  const result = beginCheckout(req.userId!, Number(country_id), String(package_key));
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  res.json(result);
+});
+
+app.get("/api/gold-purchase/orders", requireAuth, (req, res) => {
+  res.json(getOrders(req.userId!));
+});
+
+// Provider webhook. Deliberately NOT a plain authenticated route: fulfilment
+// must only ever follow a signature-verified payment event, or players could
+// mint gold themselves. Returns 503 until a provider is configured.
+app.post("/api/gold-purchase/webhook", (req, res) => {
+  if (!process.env.STRIPE_SECRET_KEY || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(503).json({ error: "payment provider not configured" });
+  }
+  // TODO(payments): verify the Stripe signature against STRIPE_WEBHOOK_SECRET
+  // here, and only then call fulfilOrder for the order in the event metadata.
+  return res.status(501).json({ error: "webhook signature verification not implemented" });
+});
+
+// --- Worlds & the galaxy clock (items 1 & 2) ---
+app.get("/api/worlds", (_req, res) => {
+  res.json(listWorlds());
+});
+
+app.get("/api/worlds/:id", (req, res) => {
+  const w = getWorld(Number(req.params.id));
+  if (!w) return res.status(404).json({ error: "world not found" });
+  res.json(w);
+});
+
+app.get("/api/galaxy", (_req, res) => {
+  res.json({ galaxy_day: getGalaxyDay(), open_world_id: getOpenWorldId() });
 });
 
 // --- List all countries (public — needed for attack targets, diplomacy pickers, world panel) ---
@@ -155,10 +214,41 @@ app.get("/api/me/countries", requireAuth, (req, res) => {
 });
 
 // --- Get one country (public read; the dashboard needs to show your own country's full state) ---
+// Item 19 asked for military strength to be secret, "potentially unlocked with
+// intelligence". This endpoint was public and did SELECT * — handing any
+// stranger (no account, no token) every country's money, resources, soil,
+// contamination and power_score. That made the secrecy purely cosmetic (the UI
+// hid what the API gave away) and made the whole Intelligence/Spying system
+// worthless, since every field a spy report reveals was already free here.
+//
+// Owners still get everything. Everyone else gets only what the world
+// leaderboard already shows publicly.
+const PUBLIC_COUNTRY_FIELDS = [
+  "id",
+  "country_name",
+  "capital_city_name",
+  "current_age",
+  "land",
+  "population",
+  "origin",
+  "world_id",
+] as const;
+
 app.get("/api/countries/:id", (req, res) => {
-  const country = db.prepare("SELECT * FROM countries WHERE id = ?").get(req.params.id);
+  const country = db.prepare("SELECT * FROM countries WHERE id = ?").get(req.params.id) as
+    | Record<string, unknown>
+    | undefined;
   if (!country) return res.status(404).json({ error: "not found" });
-  res.json(country);
+
+  // The optional-auth middleware attaches req.userId when a valid token is
+  // present, and simply moves on when it isn't.
+  if (req.userId !== undefined && country.owner_user_id === req.userId) {
+    return res.json(country);
+  }
+
+  const publicView: Record<string, unknown> = {};
+  for (const key of PUBLIC_COUNTRY_FIELDS) publicView[key] = country[key];
+  res.json(publicView);
 });
 
 // --- Update player-controlled sliders (mutating — ownership required) ---
@@ -242,7 +332,11 @@ app.post("/api/countries/:id/units/:key/buy", (req, res) => {
 });
 
 app.get("/api/countries/:id/targets", (req, res) => {
-  res.json(getAttackTargets(Number(req.params.id)));
+  // Was public: anyone could read any country's target list, power scores and
+  // all. Your own targets only.
+  const countryId = assertOwnsCountry(req, res, req.params.id);
+  if (countryId === null) return;
+  res.json(getAttackTargets(countryId));
 });
 
 app.post("/api/countries/:id/attack/:targetId", (req, res) => {
@@ -316,6 +410,14 @@ app.get("/api/countries/:id/groups", (req, res) => {
   res.json(getCountryGroups(Number(req.params.id)));
 });
 
+app.get("/api/countries/:id/group-benefits", (req, res) => {
+  res.json(getGroupBenefits(Number(req.params.id)));
+});
+
+app.get("/api/group-types", (_req, res) => {
+  res.json(getGroupTypeInfo());
+});
+
 app.post("/api/groups", (req, res) => {
   const { leader_country_id, group_type, name } = req.body;
   const countryId = assertOwnsCountryId(req, res, Number(leader_country_id));
@@ -367,7 +469,8 @@ app.post("/api/countries/:id/gold/sell", (req, res) => {
 
 app.get("/api/market/orders", (req, res) => {
   const resource = req.query.resource as any;
-  res.json(listOpenOrders(resource));
+  const worldId = req.query.world_id !== undefined ? Number(req.query.world_id) : undefined;
+  res.json(listOpenOrders(resource, worldId));
 });
 
 app.post("/api/countries/:id/market/sell", (req, res) => {
@@ -434,25 +537,22 @@ app.get("/api/countries/:id/jobs", (req, res) => {
   res.json(getJobs(Number(req.params.id)));
 });
 
-app.post("/api/countries/:id/jobs/:key/assign", (req, res) => {
-  const countryId = assertOwnsCountry(req, res, req.params.id);
-  if (countryId === null) return;
-  const result = assignWorkers(countryId, req.params.key, Number(req.body.workers));
-  if (!result.ok) return res.status(400).json({ error: result.error });
-  res.json({ ok: true });
-});
-
 // ============================================================================
 // BANK LOANS
 // ============================================================================
 
 app.post("/api/loans", (req, res) => {
-  const { lender_group_id, borrower_country_id, principal, interest_rate_pct } = req.body;
+  // interest_rate_pct is deliberately NOT read from the body — the house sets it.
+  const { lender_group_id, borrower_country_id, principal } = req.body;
   const countryId = assertOwnsCountryId(req, res, Number(borrower_country_id));
   if (countryId === null) return;
-  const result = issueLoan(Number(lender_group_id), countryId, Number(principal), Number(interest_rate_pct));
+  const result = issueLoan(Number(lender_group_id), countryId, Number(principal));
   if (!result.ok) return res.status(400).json({ error: result.error });
   res.json({ ok: true });
+});
+
+app.get("/api/countries/:id/credit-limit", (req, res) => {
+  res.json({ max_loan: maxLoanFor(Number(req.params.id)), interest_rate_pct: LOAN_INTEREST_RATE_PCT });
 });
 
 app.post("/api/loans/:id/repay", (req, res) => {
@@ -610,10 +710,18 @@ app.get("/api/countries/:id/monuments", (req, res) => {
   res.json(getMonuments(Number(req.params.id)));
 });
 
+app.get("/api/countries/:id/monument-sizes", (req, res) => {
+  const country = db
+    .prepare("SELECT current_age FROM countries WHERE id = ?")
+    .get(Number(req.params.id)) as { current_age: string } | undefined;
+  const cityId = req.query.city_id ? Number(req.query.city_id) : undefined;
+  res.json(getMonumentSizeOptions(country?.current_age ?? "stone", cityId));
+});
+
 app.post("/api/cities/:cityId/monuments", (req, res) => {
   const countryId = assertOwnsCountryId(req, res, Number(req.body.country_id));
   if (countryId === null) return;
-  const result = buildMonument(Number(req.params.cityId), countryId, req.body.name);
+  const result = buildMonument(Number(req.params.cityId), countryId, req.body.name, req.body.size);
   if (!result.ok) return res.status(400).json({ error: result.error });
   res.json({ ok: true });
 });
@@ -622,17 +730,23 @@ app.post("/api/cities/:cityId/monuments", (req, res) => {
 // WORLD / META (all read-only, public)
 // ============================================================================
 
+// All /api/world/* reads take an optional ?world_id= so the World tab shows
+// the stats for the world you're actually playing on (item 1).
+function worldScope(req: any): number | undefined {
+  return req.query.world_id !== undefined ? Number(req.query.world_id) : undefined;
+}
+
 app.get("/api/world/countries", (req, res) => {
   const sort = (req.query.sort as any) ?? "land";
-  res.json(listCountriesSorted(sort));
+  res.json(listCountriesSorted(sort, worldScope(req)));
 });
 
 app.get("/api/world/groups", (_req, res) => {
   res.json(listGroupsSorted());
 });
 
-app.get("/api/world/records", (_req, res) => {
-  res.json(getRecords());
+app.get("/api/world/records", (req, res) => {
+  res.json(getRecords(worldScope(req)));
 });
 
 app.get("/api/world/wars", (_req, res) => {
@@ -641,6 +755,10 @@ app.get("/api/world/wars", (_req, res) => {
 
 app.get("/api/world/history", (_req, res) => {
   res.json(getHistory());
+});
+
+app.get("/api/world/totals", (req, res) => {
+  res.json(getWorldTotals(worldScope(req)));
 });
 
 // ============================================================================
@@ -695,8 +813,8 @@ app.post("/api/countries/:id/community-points/ad-watch", (req, res) => {
   res.json(result);
 });
 
-app.get("/api/community-points/redemption-options", (_req, res) => {
-  res.json(getRedemptionOptions());
+app.get("/api/countries/:id/community-points/redemption-options", (req, res) => {
+  res.json(getRedemptionOptions(Number(req.params.id)));
 });
 
 app.post("/api/countries/:id/community-points/redeem", (req, res) => {
@@ -715,9 +833,38 @@ app.get("/api/countries/:id/community-points/history", (req, res) => {
 // TICK ENGINE (demo-only trigger; production uses a real scheduler)
 // ============================================================================
 
-app.post("/api/tick/run", (_req, res) => {
+// Manual tick trigger.
+//
+// This used to be wide open: no auth, no throttle, and a button in the player
+// UI wired straight to it. Any stranger could advance the whole game for every
+// player as fast as they could send requests — the entire "1 tick = 1 hour"
+// design was fiction. Real progression is now driven by the scheduler; this
+// endpoint remains only as an operator/testing tool and FAILS CLOSED in
+// production: if ADMIN_SECRET isn't configured, nobody can trigger a tick.
+app.post("/api/tick/run", (req, res) => {
+  const isProd = process.env.NODE_ENV === "production";
+  const secret = process.env.ADMIN_SECRET;
+
+  if (isProd) {
+    if (!secret) {
+      return res.status(403).json({ error: "manual ticks are disabled in production" });
+    }
+    if (req.get("x-admin-secret") !== secret) {
+      return res.status(403).json({ error: "forbidden" });
+    }
+  }
+
   const result = runGlobalTick();
   res.json(result);
+});
+
+/** How long until the world next moves — so the UI can show a countdown
+ *  instead of a button that fakes progress. */
+app.get("/api/tick/next", (_req, res) => {
+  res.json({
+    seconds_until_next_tick: secondsUntilNextTick(),
+    tick_interval_seconds: Math.round(TICK_INTERVAL_MS / 1000),
+  });
 });
 
 function clamp(v: number, min: number, max: number) {
@@ -744,4 +891,6 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 const PORT = process.env.PORT ? Number(process.env.PORT) : 4000;
 app.listen(PORT, () => {
   console.log(`Megalomania API listening on http://localhost:${PORT}`);
+  // The world must move on its own — this is what was missing.
+  startScheduler();
 });

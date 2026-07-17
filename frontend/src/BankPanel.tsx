@@ -6,14 +6,14 @@
 
 import { useEffect, useState } from "react";
 import type { Country, LoanEntry, GroupSummary } from "./api";
-import { getLoans, requestLoan, repayLoan, getCountryGroups } from "./api";
+import { getLoans, requestLoan, repayLoan, getCountryGroups, getCreditLimit } from "./api";
 
 export function BankPanel({ country, refreshKey }: { country: Country; refreshKey: number }) {
   const [loans, setLoans] = useState<LoanEntry[]>([]);
   const [bankGroups, setBankGroups] = useState<GroupSummary[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
   const [principal, setPrincipal] = useState(100);
-  const [rate, setRate] = useState(5);
+  const [credit, setCredit] = useState<{ max_loan: number; interest_rate_pct: number } | null>(null);
   const [repayAmounts, setRepayAmounts] = useState<Record<number, number>>({});
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -21,6 +21,7 @@ export function BankPanel({ country, refreshKey }: { country: Country; refreshKe
     const [l, g] = await Promise.all([getLoans(country.id), getCountryGroups(country.id)]);
     setLoans(l);
     setBankGroups(g.filter((gr) => gr.group_type === "bank"));
+    getCreditLimit(country.id).then(setCredit).catch(() => {});
   }
 
   useEffect(() => {
@@ -30,7 +31,7 @@ export function BankPanel({ country, refreshKey }: { country: Country; refreshKe
 
   async function handleRequestLoan() {
     if (!selectedGroup) return;
-    const r = await requestLoan(selectedGroup, country.id, principal, rate);
+    const r = await requestLoan(selectedGroup, country.id, principal);
     setNotice(r.ok ? "Loan issued." : r.error ?? "Failed");
     await refresh();
   }
@@ -72,14 +73,6 @@ export function BankPanel({ country, refreshKey }: { country: Country; refreshKe
             placeholder="Principal"
             className="w-24 bg-black/20 border border-white/10 rounded px-2 py-1 text-xs"
           />
-          <input
-            type="number"
-            min={0}
-            value={rate}
-            onChange={(e) => setRate(Number(e.target.value))}
-            placeholder="Interest %"
-            className="w-20 bg-black/20 border border-white/10 rounded px-2 py-1 text-xs"
-          />
           <button
             onClick={handleRequestLoan}
             className="text-xs rounded-full px-3 py-1 bg-[var(--accent-primary)] text-[var(--bg-deep)] font-medium"
@@ -87,6 +80,14 @@ export function BankPanel({ country, refreshKey }: { country: Country; refreshKe
             Request Loan
           </button>
         </div>
+      )}
+
+      {bankGroups.length > 0 && credit && (
+        <p className="text-[11px] text-[var(--text-muted)]">
+          Credit limit {Math.round(credit.max_loan).toLocaleString()} · interest{" "}
+          {credit.interest_rate_pct}% (set by the bank, not by you). One loan at a time; let the
+          balance reach 3x the principal and you default, costing approval and barring future loans.
+        </p>
       )}
 
       <div>
